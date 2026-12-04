@@ -41,6 +41,7 @@ class OrganizationMember(relay.Node):
     role: OrganizationMemberRoleEnum
     status: OrganizationMemberStatusEnum
     user: OrganizationUser | None
+    invite_expires_at: datetime | None = None
     created: datetime
     updated: datetime
     _protected_symmetric_key: strawberry.Private[str | None] = None
@@ -78,6 +79,7 @@ class OrganizationMember(relay.Node):
             role=OrganizationMemberRoleEnum(model.role),
             status=OrganizationMemberStatusEnum(model.status),
             user=org_user,
+            invite_expires_at=model.invite_expires_at,
             created=model.created,
             updated=model.updated,
             _protected_symmetric_key=model.protected_symmetric_key,
@@ -164,6 +166,16 @@ class AcceptOrganizationInviteInput:
 
 
 @strawberry.input
+class ResendInviteInput:
+    member_id: relay.GlobalID
+
+
+@strawberry.input
+class CancelInviteInput:
+    member_id: relay.GlobalID
+
+
+@strawberry.input
 class ConfirmMemberInput:
     member_id: relay.GlobalID
     protected_symmetric_key: str
@@ -203,6 +215,16 @@ InviteUserPayload = Annotated[
 AcceptInvitePayload = Annotated[
     OrganizationMember | OrganizationMutateFailed,
     strawberry.union("AcceptInvitePayload"),
+]
+
+ResendInvitePayload = Annotated[
+    OrganizationMember | OrganizationMutateFailed,
+    strawberry.union("ResendInvitePayload"),
+]
+
+CancelInvitePayload = Annotated[
+    OrganizationMember | OrganizationMutateFailed,
+    strawberry.union("CancelInvitePayload"),
 ]
 
 ConfirmMemberPayload = Annotated[
