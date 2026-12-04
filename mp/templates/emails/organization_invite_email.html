@@ -1,0 +1,32 @@
+<section>
+    <header>
+        <h1>MellonPass</h1>
+    </header>
+    <p>
+        You have been invited to join <strong>{{ organization_name }}</strong> on MellonPass.
+    </p>
+    <p>
+        <strong>Already have a MellonPass account?</strong><br>
+        Sign in with this email address and accept the invitation using the link or token below.
+    </p>
+    <p>
+        <strong>New to MellonPass?</strong><br>
+        Create a MellonPass account using this exact email address at
+        <a href="{{ sign_up_link }}">{{ sign_up_link }}</a>, then sign in and accept the invitation using the token below.
+    </p>
+    <p>
+        <a href="{{ accept_link }}">Accept invitation</a> ({{ accept_link }})
+    </p>
+    <p>
+        Invitation token: <code>{{ invite_token }}</code>
+    </p>
+    <p>
+        This invitation expires in {{ expiry_days }} days{% if expires_at %} ({{ expires_at|date:"Y-m-d H:i T" }}){% endif %}.
+    </p>
+    <p>
+        If you were not expecting this invitation, you can safely ignore this email.
+    </p>
+    <footer>
+        © {% now "Y" %} MellonPass.
+    </footer>
+</section>
