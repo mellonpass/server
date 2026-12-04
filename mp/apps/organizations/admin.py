@@ -26,6 +26,7 @@ class OrganizationMemberAdmin(admin.ModelAdmin):
         "user",
         "role",
         "status",
+        "invite_expires_at",
         "created",
     )
     list_filter = ("role", "status", "created")
@@ -33,6 +34,7 @@ class OrganizationMemberAdmin(admin.ModelAdmin):
     readonly_fields = (
         "uuid",
         "invite_token",
+        "invite_expires_at",
         "protected_symmetric_key",
         "created",
         "updated",

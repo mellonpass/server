@@ -1,8 +1,10 @@
 import base64
 import os
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
+from django.utils import timezone
 
 from mp.apps.authx.tests.factories import UserFactory
 from mp.apps.organizations.models import (
@@ -13,6 +15,7 @@ from mp.apps.organizations.models import (
 )
 from mp.apps.organizations.services import (
     accept_invite,
+    cancel_invite,
     confirm_member,
     create_organization,
     get_organization_by_user_and_uuid,
@@ -21,6 +24,7 @@ from mp.apps.organizations.services import (
     get_user_organizations,
     invite_user,
     is_org_admin_or_owner,
+    resend_invite,
     revoke_member,
 )
 from mp.apps.organizations.tests.factories import (
@@ -861,3 +865,254 @@ def test_get_organization_members_org_not_found():
     user = UserFactory()
     with pytest.raises(ServiceValidationError, match="Organization does not exist"):
         get_organization_members(requester=user, organization_uuid=uuid4())
+
+
+def test_invite_user_sets_expiry_and_is_non_enumerating():
+    owner = UserFactory()
+    existing_user = UserFactory(email="existing-target@example.com")
+    org = OrganizationFactory()
+    OrganizationMemberFactory.create_confirmed(
+        organization=org,
+        user=owner,
+        role=OrganizationMemberRole.OWNER,
+    )
+
+    before = timezone.now()
+    existing_member = invite_user(
+        inviter=owner,
+        organization_uuid=org.uuid,
+        email=existing_user.email,
+        role=OrganizationMemberRole.MEMBER,
+    )
+    unregistered_member = invite_user(
+        inviter=owner,
+        organization_uuid=org.uuid,
+        email="nonexistent-target@example.com",
+        role=OrganizationMemberRole.MEMBER,
+    )
+    after = timezone.now()
+
+    for member in (existing_member, unregistered_member):
+        assert member.user is None
+        assert member.status == OrganizationMemberStatus.INVITED
+        assert member.invite_token is not None
+        assert member.invite_expires_at is not None
+        assert (
+            before + timedelta(days=7)
+            <= member.invite_expires_at
+            <= after + timedelta(days=7)
+        )
+
+
+def test_invite_user_reissues_expired_invitation():
+    owner = UserFactory()
+    org = OrganizationFactory()
+    OrganizationMemberFactory.create_confirmed(
+        organization=org,
+        user=owner,
+        role=OrganizationMemberRole.OWNER,
+    )
+    expired_member = OrganizationMemberFactory(
+        organization=org,
+        email="expired@example.com",
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="old-expired-token",
+        invite_expires_at=timezone.now() - timedelta(hours=1),
+    )
+
+    reinvited = invite_user(
+        inviter=owner,
+        organization_uuid=org.uuid,
+        email="expired@example.com",
+        role=OrganizationMemberRole.ADMIN,
+    )
+
+    assert reinvited.pk == expired_member.pk
+    assert reinvited.status == OrganizationMemberStatus.INVITED
+    assert reinvited.role == OrganizationMemberRole.ADMIN
+    assert reinvited.invite_token != "old-expired-token"
+    assert reinvited.invite_expires_at is not None
+    assert reinvited.invite_expires_at > timezone.now()
+
+
+def test_accept_invite_rejects_expired_token_and_clears_expiry_on_success():
+    user = UserFactory(email="invitee@example.com")
+    org = OrganizationFactory()
+    expired_member = OrganizationMemberFactory(
+        organization=org,
+        email=user.email,
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="expired-token",
+        invite_expires_at=timezone.now() - timedelta(seconds=1),
+    )
+
+    with pytest.raises(
+        ServiceValidationError, match="Invalid or expired invitation token"
+    ):
+        accept_invite(user=user, invite_token="expired-token")
+
+    expired_member.refresh_from_db()
+    assert expired_member.status == OrganizationMemberStatus.INVITED
+    assert expired_member.user is None
+
+    expired_member.invite_expires_at = timezone.now() + timedelta(days=1)
+    expired_member.save()
+
+    accepted = accept_invite(user=user, invite_token="expired-token")
+    assert accepted.status == OrganizationMemberStatus.ACCEPTED
+    assert accepted.user == user
+    assert accepted.invite_token is None
+    assert accepted.invite_expires_at is None
+
+
+def test_resend_invite_success_and_boundaries():
+    owner = UserFactory()
+    admin = UserFactory()
+    regular = UserFactory()
+    org = OrganizationFactory()
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=owner, role=OrganizationMemberRole.OWNER
+    )
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=admin, role=OrganizationMemberRole.ADMIN
+    )
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=regular, role=OrganizationMemberRole.MEMBER
+    )
+
+    invited_member = OrganizationMemberFactory(
+        organization=org,
+        email="pending@example.com",
+        role=OrganizationMemberRole.MEMBER,
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="initial-token",
+        invite_expires_at=timezone.now() - timedelta(days=1),
+    )
+    invited_owner = OrganizationMemberFactory(
+        organization=org,
+        email="pending-owner@example.com",
+        role=OrganizationMemberRole.OWNER,
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="owner-token",
+        invite_expires_at=timezone.now() + timedelta(days=1),
+    )
+    accepted_member = OrganizationMemberFactory(
+        organization=org,
+        user=UserFactory(),
+        email="accepted@example.com",
+        status=OrganizationMemberStatus.ACCEPTED,
+    )
+
+    with pytest.raises(
+        ServiceValidationError, match="Only organization owners or admins"
+    ):
+        resend_invite(inviter=regular, member_uuid=invited_member.uuid)
+
+    with pytest.raises(
+        ServiceValidationError, match="Admins cannot resend invitations with the OWNER"
+    ):
+        resend_invite(inviter=admin, member_uuid=invited_owner.uuid)
+
+    with pytest.raises(
+        ServiceValidationError, match="Only pending invitations can be resent"
+    ):
+        resend_invite(inviter=owner, member_uuid=accepted_member.uuid)
+
+    resent = resend_invite(
+        inviter=admin,
+        member_uuid=invited_member.uuid,
+    )
+    assert resent.invite_token is not None
+    assert resent.invite_token != "initial-token"
+    assert resent.invite_expires_at is not None
+    assert resent.invite_expires_at > timezone.now()
+    assert resent.user is None
+
+
+def test_cancel_invite_success_and_boundaries():
+    owner = UserFactory()
+    admin = UserFactory()
+    regular = UserFactory()
+    org = OrganizationFactory()
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=owner, role=OrganizationMemberRole.OWNER
+    )
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=admin, role=OrganizationMemberRole.ADMIN
+    )
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=regular, role=OrganizationMemberRole.MEMBER
+    )
+
+    invited_member = OrganizationMemberFactory(
+        organization=org,
+        email="cancelme@example.com",
+        role=OrganizationMemberRole.MEMBER,
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="cancel-token",
+        invite_expires_at=timezone.now() + timedelta(days=7),
+    )
+    invited_owner = OrganizationMemberFactory(
+        organization=org,
+        email="cancel-owner@example.com",
+        role=OrganizationMemberRole.OWNER,
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="cancel-owner-token",
+    )
+    accepted_member = OrganizationMemberFactory(
+        organization=org,
+        user=UserFactory(),
+        email="accepted@example.com",
+        status=OrganizationMemberStatus.ACCEPTED,
+    )
+
+    with pytest.raises(
+        ServiceValidationError, match="Only organization owners or admins"
+    ):
+        cancel_invite(canceler=regular, member_uuid=invited_member.uuid)
+
+    with pytest.raises(
+        ServiceValidationError, match="Admins cannot cancel invitations with the OWNER"
+    ):
+        cancel_invite(canceler=admin, member_uuid=invited_owner.uuid)
+
+    with pytest.raises(
+        ServiceValidationError, match="Only pending invitations can be canceled"
+    ):
+        cancel_invite(canceler=owner, member_uuid=accepted_member.uuid)
+
+    canceled = cancel_invite(canceler=admin, member_uuid=invited_member.uuid)
+    assert canceled.status == OrganizationMemberStatus.REVOKED
+    assert canceled.invite_token is None
+    assert canceled.invite_expires_at is None
+    assert canceled.protected_symmetric_key is None
+    org.refresh_from_db()
+    assert org.key_version == 1
+
+
+def test_revoke_member_clears_invite_expires_at():
+    owner = UserFactory()
+    org = OrganizationFactory()
+    owner_member = OrganizationMemberFactory.create_confirmed(
+        organization=org,
+        user=owner,
+        role=OrganizationMemberRole.OWNER,
+    )
+    invited_member = OrganizationMemberFactory(
+        organization=org,
+        email="invited@example.com",
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="pending-invite-token",
+        invite_expires_at=timezone.now() + timedelta(days=7),
+    )
+
+    revoked = revoke_member(
+        revoker=owner,
+        member_uuid=invited_member.uuid,
+        expected_key_version=1,
+        member_keys={owner_member.uuid: "v2-owner-key"},
+        cipher_keys={},
+    )
+    assert revoked.status == OrganizationMemberStatus.REVOKED
+    assert revoked.invite_token is None
+    assert revoked.invite_expires_at is None

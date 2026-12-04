@@ -1,6 +1,8 @@
 import secrets
+from datetime import datetime, timedelta
 from uuid import UUID
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
@@ -23,6 +25,11 @@ ADMIN_ROLES = (
     OrganizationMemberRole.OWNER,
     OrganizationMemberRole.ADMIN,
 )
+
+
+def _get_invite_expiry() -> datetime:
+    """Compute the expiration timestamp for a newly issued invitation token."""
+    return timezone.now() + timedelta(days=settings.ORGANIZATION_INVITE_EXPIRY_DAYS)
 
 
 def is_org_admin_or_owner(user: User, organization: Organization) -> bool:
@@ -132,30 +139,43 @@ def invite_user(
         err_msg = "Invalid email address format."
         raise ServiceValidationError(err_msg) from err
 
-    existing_member = OrganizationMember.objects.filter(
-        organization=organization,
-        email=cleaned_email,
-    ).first()
+    existing_member = (
+        OrganizationMember.objects.select_for_update()
+        .filter(
+            organization=organization,
+            email=cleaned_email,
+        )
+        .first()
+    )
 
     invite_token = secrets.token_urlsafe(32)
+    invite_expires_at = _get_invite_expiry()
 
     if existing_member:
-        if existing_member.status in (
-            OrganizationMemberStatus.INVITED,
-            OrganizationMemberStatus.ACCEPTED,
-            OrganizationMemberStatus.CONFIRMED,
+        has_active_invite = (
+            existing_member.status == OrganizationMemberStatus.INVITED
+            and not existing_member.is_invite_expired
+        )
+        if (
+            existing_member.status
+            in (
+                OrganizationMemberStatus.ACCEPTED,
+                OrganizationMemberStatus.CONFIRMED,
+            )
+            or has_active_invite
         ):
             err_msg = (
                 "A member with this email already exists or has a pending invitation."
             )
             raise ServiceValidationError(err_msg)
 
-        # If existing record was REVOKED, re-issue a fresh invitation
+        # Re-issue a fresh invitation when the prior invite was REVOKED or expired
         existing_member.status = OrganizationMemberStatus.INVITED
         existing_member.role = role
         existing_member.user = None
         existing_member.protected_symmetric_key = None
         existing_member.invite_token = invite_token
+        existing_member.invite_expires_at = invite_expires_at
         existing_member.save()
         return existing_member
 
@@ -165,6 +185,7 @@ def invite_user(
         role=role,
         status=OrganizationMemberStatus.INVITED,
         invite_token=invite_token,
+        invite_expires_at=invite_expires_at,
     )
 
 
@@ -191,7 +212,7 @@ def accept_invite(
         .first()
     )
 
-    if not member:
+    if not member or member.is_invite_expired:
         err_msg = "Invalid or expired invitation token."
         raise ServiceValidationError(err_msg)
 
@@ -215,6 +236,86 @@ def accept_invite(
     member.user = user
     member.status = OrganizationMemberStatus.ACCEPTED
     member.invite_token = None
+    member.invite_expires_at = None
+    member.save()
+
+    return member
+
+
+def _lock_invited_member_for_admin(
+    actor: User,
+    member_uuid: UUID,
+    *,
+    forbidden_message: str,
+    owner_role_message: str,
+    status_message: str,
+) -> OrganizationMember:
+    """Lock a pending INVITED member row and verify actor admin/owner permissions."""
+    try:
+        member = (
+            OrganizationMember.objects.select_for_update(of=("self",))
+            .select_related("organization")
+            .get(uuid=member_uuid)
+        )
+    except OrganizationMember.DoesNotExist as err:
+        err_msg = "Organization member not found."
+        raise ServiceValidationError(err_msg) from err
+
+    if not is_org_admin_or_owner(actor, member.organization):
+        raise ServiceValidationError(forbidden_message)
+
+    actor_membership = get_confirmed_membership(actor, member.organization)
+    if (
+        actor_membership.role == OrganizationMemberRole.ADMIN
+        and member.role == OrganizationMemberRole.OWNER
+    ):
+        raise ServiceValidationError(owner_role_message)
+
+    if member.status != OrganizationMemberStatus.INVITED:
+        raise ServiceValidationError(status_message)
+
+    return member
+
+
+@transaction.atomic
+def resend_invite(
+    inviter: User,
+    member_uuid: UUID,
+) -> OrganizationMember:
+    """Rotate the invitation token and extend expiration for a pending invite."""
+    member = _lock_invited_member_for_admin(
+        inviter,
+        member_uuid,
+        forbidden_message="Only organization owners or admins can resend invitations.",
+        owner_role_message="Admins cannot resend invitations with the OWNER role.",
+        status_message="Only pending invitations can be resent.",
+    )
+
+    member.invite_token = secrets.token_urlsafe(32)
+    member.invite_expires_at = _get_invite_expiry()
+    member.save()
+
+    return member
+
+
+@transaction.atomic
+def cancel_invite(
+    canceler: User,
+    member_uuid: UUID,
+) -> OrganizationMember:
+    """Cancel a pending INVITED membership without requiring key rotation."""
+    member = _lock_invited_member_for_admin(
+        canceler,
+        member_uuid,
+        forbidden_message="Only organization owners or admins can cancel invitations.",
+        owner_role_message="Admins cannot cancel invitations with the OWNER role.",
+        status_message="Only pending invitations can be canceled.",
+    )
+
+    member.status = OrganizationMemberStatus.REVOKED
+    member.invite_token = None
+    member.invite_expires_at = None
+    member.protected_symmetric_key = None
     member.save()
 
     return member
@@ -482,6 +583,7 @@ def revoke_member(
 
     member.status = OrganizationMemberStatus.REVOKED
     member.invite_token = None
+    member.invite_expires_at = None
     member.protected_symmetric_key = None
     member.save()
 
