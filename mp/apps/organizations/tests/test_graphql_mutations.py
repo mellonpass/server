@@ -1,7 +1,11 @@
 import base64
 import os
+from datetime import timedelta
 
 import pytest
+from django.core.cache import cache
+from django.test import override_settings
+from django.utils import timezone
 from strawberry import relay
 
 from mp.apps.authx.tests.factories import UserFactory
@@ -998,3 +1002,398 @@ def test_accept_invite_mutation_already_member():
         payload = response.data["organization"]["acceptInvite"]
         assert payload["__typename"] == "OrganizationMutateFailed"
         assert "User is already a member of this organization" in payload["message"]
+
+
+def test_invite_user_mutation_non_enumerating_existing_vs_non_existing(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
+    owner = UserFactory()
+    existing_user = UserFactory(email="registered@example.com")
+    org = OrganizationFactory()
+    OrganizationMemberFactory.create_confirmed(
+        organization=org,
+        user=owner,
+        role=OrganizationMemberRole.OWNER,
+    )
+
+    client = TestClient("/graphql")
+    query = """
+        mutation InviteUser($input: InviteUserInput!) {
+            organization {
+                inviteUser(input: $input) {
+                    __typename
+                    ... on OrganizationMember {
+                        id
+                        email
+                        role
+                        status
+                        publicKey
+                        inviteExpiresAt
+                        user {
+                            id
+                            email
+                            publicKey
+                        }
+                    }
+                    ... on OrganizationMutateFailed {
+                        message
+                    }
+                }
+            }
+        }
+    """
+    org_id = relay.to_base64("Organization", str(org.uuid))
+
+    with client.login(owner):
+        resp_existing = client.query(
+            query,
+            variables={"input": {"organizationId": org_id, "email": existing_user.email}},
+            headers={"Origin": "https://web.example.com"},
+        )
+        resp_new = client.query(
+            query,
+            variables={
+                "input": {
+                    "organizationId": org_id,
+                    "email": "unregistered@example.com",
+                }
+            },
+            headers={"Origin": "https://web.example.com"},
+        )
+
+    assert resp_existing.errors is None
+    assert resp_new.errors is None
+    payload_existing = resp_existing.data["organization"]["inviteUser"]
+    payload_new = resp_new.data["organization"]["inviteUser"]
+
+    for payload in (payload_existing, payload_new):
+        assert payload["__typename"] == "OrganizationMember"
+        assert payload["role"] == "MEMBER"
+        assert payload["status"] == "INVITED"
+        assert payload["publicKey"] is None
+        assert payload["user"] is None
+        assert payload["inviteExpiresAt"] is not None
+
+    assert mock_task.call_count == 2
+    assert all(
+        call.kwargs["app_origin"] == "https://web.example.com"
+        for call in mock_task.call_args_list
+    )
+
+
+def test_accept_invite_mutation_expired_token_returns_generic_error():
+    user = UserFactory(email="alice@example.com")
+    org = OrganizationFactory()
+    OrganizationMemberFactory(
+        organization=org,
+        email="alice@example.com",
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="expired-token-value",
+        invite_expires_at=timezone.now() - timedelta(minutes=5),
+    )
+
+    client = TestClient("/graphql")
+    query = """
+        mutation AcceptInvite($input: AcceptOrganizationInviteInput!) {
+            organization {
+                acceptInvite(input: $input) {
+                    __typename
+                    ... on OrganizationMutateFailed {
+                        message
+                    }
+                }
+            }
+        }
+    """
+
+    with client.login(user):
+        expired_resp = client.query(
+            query,
+            variables={"input": {"inviteToken": "expired-token-value"}},
+        )
+        unknown_resp = client.query(
+            query,
+            variables={"input": {"inviteToken": "unknown-token-value"}},
+        )
+
+    assert expired_resp.errors is None
+    assert unknown_resp.errors is None
+    assert (
+        expired_resp.data["organization"]["acceptInvite"]
+        == unknown_resp.data["organization"]["acceptInvite"]
+    )
+    assert expired_resp.data["organization"]["acceptInvite"] == {
+        "__typename": "OrganizationMutateFailed",
+        "message": "Invalid service process: Invalid or expired invitation token.",
+    }
+
+
+def test_resend_invite_mutation_success_and_failures(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
+    owner = UserFactory()
+    regular = UserFactory()
+    org = OrganizationFactory()
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=owner, role=OrganizationMemberRole.OWNER
+    )
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=regular, role=OrganizationMemberRole.MEMBER
+    )
+    invited = OrganizationMemberFactory(
+        organization=org,
+        email="pending@example.com",
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="old-token",
+        invite_expires_at=timezone.now() - timedelta(days=1),
+    )
+
+    client = TestClient("/graphql")
+    query = """
+        mutation ResendInvite($input: ResendInviteInput!) {
+            organization {
+                resendInvite(input: $input) {
+                    __typename
+                    ... on OrganizationMember {
+                        id
+                        email
+                        status
+                        inviteExpiresAt
+                        user {
+                            id
+                        }
+                    }
+                    ... on OrganizationMutateFailed {
+                        message
+                    }
+                }
+            }
+        }
+    """
+    member_id = relay.to_base64("OrganizationMember", str(invited.uuid))
+
+    with client.login(regular):
+        forbidden_resp = client.query(query, variables={"input": {"memberId": member_id}})
+        assert forbidden_resp.errors is None
+        assert forbidden_resp.data["organization"]["resendInvite"]["__typename"] == (
+            "OrganizationMutateFailed"
+        )
+
+    with client.login(owner):
+        invalid_id_resp = client.query(
+            query,
+            variables={"input": {"memberId": relay.to_base64("Organization", str(org.uuid))}},
+        )
+        assert invalid_id_resp.errors is None
+        assert invalid_id_resp.data["organization"]["resendInvite"] == {
+            "__typename": "OrganizationMutateFailed",
+            "message": "Invalid member ID.",
+        }
+
+        resp = client.query(
+            query,
+            variables={"input": {"memberId": member_id}},
+            headers={"Origin": "https://app.example.com"},
+        )
+        assert resp.errors is None
+        payload = resp.data["organization"]["resendInvite"]
+        assert payload["__typename"] == "OrganizationMember"
+        assert payload["status"] == "INVITED"
+        assert payload["user"] is None
+        assert payload["inviteExpiresAt"] is not None
+
+    invited.refresh_from_db()
+    assert invited.invite_token != "old-token"
+    assert invited.invite_expires_at > timezone.now()
+    mock_task.assert_called_once_with(
+        member_uuid=str(invited.uuid),
+        app_origin="https://app.example.com",
+    )
+
+
+def test_cancel_invite_mutation_success_and_failures():
+    owner = UserFactory()
+    regular = UserFactory()
+    org = OrganizationFactory()
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=owner, role=OrganizationMemberRole.OWNER
+    )
+    OrganizationMemberFactory.create_confirmed(
+        organization=org, user=regular, role=OrganizationMemberRole.MEMBER
+    )
+    invited = OrganizationMemberFactory(
+        organization=org,
+        email="pending@example.com",
+        status=OrganizationMemberStatus.INVITED,
+        invite_token="cancel-token",
+        invite_expires_at=timezone.now() + timedelta(days=7),
+    )
+
+    client = TestClient("/graphql")
+    query = """
+        mutation CancelInvite($input: CancelInviteInput!) {
+            organization {
+                cancelInvite(input: $input) {
+                    __typename
+                    ... on OrganizationMember {
+                        id
+                        status
+                        inviteExpiresAt
+                    }
+                    ... on OrganizationMutateFailed {
+                        message
+                    }
+                }
+            }
+        }
+    """
+    member_id = relay.to_base64("OrganizationMember", str(invited.uuid))
+
+    with client.login(regular):
+        forbidden_resp = client.query(query, variables={"input": {"memberId": member_id}})
+        assert forbidden_resp.errors is None
+        assert forbidden_resp.data["organization"]["cancelInvite"]["__typename"] == (
+            "OrganizationMutateFailed"
+        )
+
+    with client.login(owner):
+        resp = client.query(query, variables={"input": {"memberId": member_id}})
+        assert resp.errors is None
+        payload = resp.data["organization"]["cancelInvite"]
+        assert payload["__typename"] == "OrganizationMember"
+        assert payload["status"] == "REVOKED"
+        assert payload["inviteExpiresAt"] is None
+
+        # Canceling an already canceled/revoked invite fails
+        second_resp = client.query(query, variables={"input": {"memberId": member_id}})
+        assert second_resp.errors is None
+        assert second_resp.data["organization"]["cancelInvite"] == {
+            "__typename": "OrganizationMutateFailed",
+            "message": "Invalid service process: Only pending invitations can be canceled.",
+        }
+
+    invited.refresh_from_db()
+    assert invited.status == OrganizationMemberStatus.REVOKED
+    assert invited.invite_token is None
+    assert invited.invite_expires_at is None
+
+
+@override_settings(
+    RATELIMIT_ENABLE=True,
+    ORGANIZATION_INVITE_USER_RATE="2/m",
+    ORGANIZATION_INVITE_IP_RATE="10/m",
+)
+def test_invite_and_resend_mutations_rate_limited(mocker):
+    mocker.patch("mp.apps.organizations.services.send_organization_invite_email_task")
+    cache.clear()
+    try:
+        owner = UserFactory()
+        org = OrganizationFactory()
+        OrganizationMemberFactory.create_confirmed(
+            organization=org, user=owner, role=OrganizationMemberRole.OWNER
+        )
+        client = TestClient("/graphql")
+        invite_query = """
+            mutation InviteUser($input: InviteUserInput!) {
+                organization {
+                    inviteUser(input: $input) {
+                        __typename
+                        ... on OrganizationMember {
+                            id
+                        }
+                        ... on OrganizationMutateFailed {
+                            message
+                        }
+                    }
+                }
+            }
+        """
+        resend_query = """
+            mutation ResendInvite($input: ResendInviteInput!) {
+                organization {
+                    resendInvite(input: $input) {
+                        __typename
+                        ... on OrganizationMutateFailed {
+                            message
+                        }
+                    }
+                }
+            }
+        """
+        org_id = relay.to_base64("Organization", str(org.uuid))
+
+        with client.login(owner):
+            first = client.query(
+                invite_query,
+                variables={"input": {"organizationId": org_id, "email": "u1@example.com"}},
+            )
+            assert first.data["organization"]["inviteUser"]["__typename"] == "OrganizationMember"
+            member_id = first.data["organization"]["inviteUser"]["id"]
+
+            second = client.query(
+                invite_query,
+                variables={"input": {"organizationId": org_id, "email": "u2@example.com"}},
+            )
+            assert second.data["organization"]["inviteUser"]["__typename"] == "OrganizationMember"
+
+            third = client.query(
+                invite_query,
+                variables={"input": {"organizationId": org_id, "email": "u3@example.com"}},
+            )
+            assert third.data["organization"]["inviteUser"] == {
+                "__typename": "OrganizationMutateFailed",
+                "message": "Too many requests. Please try again later.",
+            }
+
+            # resendInvite shares the org_invite bucket
+            resend_blocked = client.query(
+                resend_query,
+                variables={"input": {"memberId": member_id}},
+            )
+            assert resend_blocked.data["organization"]["resendInvite"] == {
+                "__typename": "OrganizationMutateFailed",
+                "message": "Too many requests. Please try again later.",
+            }
+    finally:
+        cache.clear()
+
+
+@override_settings(
+    RATELIMIT_ENABLE=True,
+    ORGANIZATION_ACCEPT_INVITE_USER_RATE="2/m",
+    ORGANIZATION_ACCEPT_INVITE_IP_RATE="10/m",
+)
+def test_accept_invite_mutation_rate_limited():
+    cache.clear()
+    try:
+        user = UserFactory(email="ratelimited@example.com")
+        client = TestClient("/graphql")
+        query = """
+            mutation AcceptInvite($input: AcceptOrganizationInviteInput!) {
+                organization {
+                    acceptInvite(input: $input) {
+                        __typename
+                        ... on OrganizationMutateFailed {
+                            message
+                        }
+                    }
+                }
+            }
+        """
+
+        with client.login(user):
+            for _ in range(2):
+                resp = client.query(query, variables={"input": {"inviteToken": "bad-token"}})
+                assert resp.data["organization"]["acceptInvite"]["message"] == (
+                    "Invalid service process: Invalid or expired invitation token."
+                )
+
+            blocked = client.query(query, variables={"input": {"inviteToken": "bad-token"}})
+            assert blocked.data["organization"]["acceptInvite"] == {
+                "__typename": "OrganizationMutateFailed",
+                "message": "Too many requests. Please try again later.",
+            }
+    finally:
+        cache.clear()
