@@ -867,7 +867,10 @@ def test_get_organization_members_org_not_found():
         get_organization_members(requester=user, organization_uuid=uuid4())
 
 
-def test_invite_user_sets_expiry_and_is_non_enumerating():
+def test_invite_user_sets_expiry_dispatches_task_and_is_non_enumerating(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
     owner = UserFactory()
     existing_user = UserFactory(email="existing-target@example.com")
     org = OrganizationFactory()
@@ -883,12 +886,14 @@ def test_invite_user_sets_expiry_and_is_non_enumerating():
         organization_uuid=org.uuid,
         email=existing_user.email,
         role=OrganizationMemberRole.MEMBER,
+        app_origin="https://app.example.com",
     )
     unregistered_member = invite_user(
         inviter=owner,
         organization_uuid=org.uuid,
         email="nonexistent-target@example.com",
         role=OrganizationMemberRole.MEMBER,
+        app_origin="https://app.example.com",
     )
     after = timezone.now()
 
@@ -897,14 +902,23 @@ def test_invite_user_sets_expiry_and_is_non_enumerating():
         assert member.status == OrganizationMemberStatus.INVITED
         assert member.invite_token is not None
         assert member.invite_expires_at is not None
-        assert (
-            before + timedelta(days=7)
-            <= member.invite_expires_at
-            <= after + timedelta(days=7)
-        )
+        assert before + timedelta(days=7) <= member.invite_expires_at <= after + timedelta(days=7)
+
+    assert mock_task.call_count == 2
+    mock_task.assert_any_call(
+        member_uuid=str(existing_member.uuid),
+        app_origin="https://app.example.com",
+    )
+    mock_task.assert_any_call(
+        member_uuid=str(unregistered_member.uuid),
+        app_origin="https://app.example.com",
+    )
 
 
-def test_invite_user_reissues_expired_invitation():
+def test_invite_user_reissues_expired_invitation(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
     owner = UserFactory()
     org = OrganizationFactory()
     OrganizationMemberFactory.create_confirmed(
@@ -933,6 +947,10 @@ def test_invite_user_reissues_expired_invitation():
     assert reinvited.invite_token != "old-expired-token"
     assert reinvited.invite_expires_at is not None
     assert reinvited.invite_expires_at > timezone.now()
+    mock_task.assert_called_once_with(
+        member_uuid=str(reinvited.uuid),
+        app_origin=None,
+    )
 
 
 def test_accept_invite_rejects_expired_token_and_clears_expiry_on_success():
@@ -955,6 +973,7 @@ def test_accept_invite_rejects_expired_token_and_clears_expiry_on_success():
     assert expired_member.status == OrganizationMemberStatus.INVITED
     assert expired_member.user is None
 
+    # Valid future expiration succeeds and clears both token and invite_expires_at
     expired_member.invite_expires_at = timezone.now() + timedelta(days=1)
     expired_member.save()
 
@@ -965,7 +984,10 @@ def test_accept_invite_rejects_expired_token_and_clears_expiry_on_success():
     assert accepted.invite_expires_at is None
 
 
-def test_resend_invite_success_and_boundaries():
+def test_resend_invite_success_and_boundaries(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
     owner = UserFactory()
     admin = UserFactory()
     regular = UserFactory()
@@ -1021,12 +1043,17 @@ def test_resend_invite_success_and_boundaries():
     resent = resend_invite(
         inviter=admin,
         member_uuid=invited_member.uuid,
+        app_origin="https://app.example.com",
     )
     assert resent.invite_token is not None
     assert resent.invite_token != "initial-token"
     assert resent.invite_expires_at is not None
     assert resent.invite_expires_at > timezone.now()
     assert resent.user is None
+    mock_task.assert_called_once_with(
+        member_uuid=str(invited_member.uuid),
+        app_origin="https://app.example.com",
+    )
 
 
 def test_cancel_invite_success_and_boundaries():
