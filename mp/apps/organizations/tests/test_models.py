@@ -1,5 +1,8 @@
+from datetime import timedelta
+
 import pytest
 from django.db import IntegrityError
+from django.utils import timezone
 
 from mp.apps.authx.tests.factories import UserFactory
 from mp.apps.organizations.models import (
@@ -172,3 +175,41 @@ def test_organization_member_user_cascade_deletion():
     user.delete()
     assert not OrganizationMember.objects.filter(id=member_id).exists()
     assert Organization.objects.filter(id=org.id).exists()
+
+
+def test_organization_member_is_invite_expired():
+    org: Organization = OrganizationFactory()
+    now = timezone.now()
+
+    expired_invited = OrganizationMemberFactory.build(
+        organization=org,
+        status=OrganizationMemberStatus.INVITED,
+        invite_expires_at=now - timedelta(seconds=1),
+    )
+    assert expired_invited.is_invite_expired is True
+
+    active_invited = OrganizationMemberFactory.build(
+        organization=org,
+        status=OrganizationMemberStatus.INVITED,
+        invite_expires_at=now + timedelta(days=1),
+    )
+    assert active_invited.is_invite_expired is False
+
+    no_expiry_invited = OrganizationMemberFactory.build(
+        organization=org,
+        status=OrganizationMemberStatus.INVITED,
+        invite_expires_at=None,
+    )
+    assert no_expiry_invited.is_invite_expired is False
+
+    for status in (
+        OrganizationMemberStatus.ACCEPTED,
+        OrganizationMemberStatus.CONFIRMED,
+        OrganizationMemberStatus.REVOKED,
+    ):
+        non_invited = OrganizationMemberFactory.build(
+            organization=org,
+            status=status,
+            invite_expires_at=now - timedelta(days=1),
+        )
+        assert non_invited.is_invite_expired is False

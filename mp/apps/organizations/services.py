@@ -169,6 +169,14 @@ def invite_user(
             )
             raise ServiceValidationError(err_msg)
 
+        if (
+            existing_member.status == OrganizationMemberStatus.INVITED
+            and existing_member.role == OrganizationMemberRole.OWNER
+            and inviter_membership.role == OrganizationMemberRole.ADMIN
+        ):
+            err_msg = "Admins cannot modify invitations with the OWNER role."
+            raise ServiceValidationError(err_msg)
+
         # Re-issue a fresh invitation when the prior invite was REVOKED or expired
         existing_member.status = OrganizationMemberStatus.INVITED
         existing_member.role = role
@@ -261,10 +269,13 @@ def _lock_invited_member_for_admin(
         err_msg = "Organization member not found."
         raise ServiceValidationError(err_msg) from err
 
-    if not is_org_admin_or_owner(actor, member.organization):
+    actor_membership = OrganizationMember.objects.filter(
+        organization=member.organization,
+        user=actor,
+        status=OrganizationMemberStatus.CONFIRMED,
+    ).first()
+    if not actor_membership or actor_membership.role not in ADMIN_ROLES:
         raise ServiceValidationError(forbidden_message)
-
-    actor_membership = get_confirmed_membership(actor, member.organization)
     if (
         actor_membership.role == OrganizationMemberRole.ADMIN
         and member.role == OrganizationMemberRole.OWNER
