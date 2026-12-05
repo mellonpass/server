@@ -258,6 +258,10 @@ NO_REPLY_EMAIL = f"no-reply@{DOMAIN}"
 # ------------------------------------------------------------
 CIPHER_DELETE_DAYS_PERIOD = 30
 
+# ORGANIZATION INVITES
+# ------------------------------------------------------------
+ORGANIZATION_INVITE_EXPIRY_DAYS = 7
+
 # FERNET
 # ------------------------------------------------------------
 DB_SYMMETRIC_KEYS = [
