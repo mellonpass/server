@@ -103,6 +103,9 @@ def _is_mutation_ratelimited(
         method=ALL,
         increment=True,
     )
+    if user_limited:
+        return True
+
     ip_limited = is_ratelimited(
         request,
         group=f"{group}_ip",
@@ -111,7 +114,7 @@ def _is_mutation_ratelimited(
         method=ALL,
         increment=True,
     )
-    return bool(user_limited or ip_limited)
+    return bool(ip_limited)
 
 
 def _get_app_origin(request: HttpRequest) -> str | None:
