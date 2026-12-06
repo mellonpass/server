@@ -188,20 +188,17 @@ def invite_user(
         existing_member.invite_token = invite_token
         existing_member.invite_expires_at = invite_expires_at
         existing_member.save()
-        send_organization_invite_email_task(
-            member_uuid=str(existing_member.uuid),
-            app_origin=app_origin,
+        member = existing_member
+    else:
+        member = OrganizationMember.objects.create(
+            organization=organization,
+            email=cleaned_email,
+            role=role,
+            status=OrganizationMemberStatus.INVITED,
+            invite_token=invite_token,
+            invite_expires_at=invite_expires_at,
         )
-        return existing_member
 
-    member = OrganizationMember.objects.create(
-        organization=organization,
-        email=cleaned_email,
-        role=role,
-        status=OrganizationMemberStatus.INVITED,
-        invite_token=invite_token,
-        invite_expires_at=invite_expires_at,
-    )
     send_organization_invite_email_task(
         member_uuid=str(member.uuid),
         app_origin=app_origin,

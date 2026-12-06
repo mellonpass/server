@@ -20,9 +20,11 @@
     <p>
         Invitation token: <code>{{ invite_token }}</code>
     </p>
+    {% if expires_at %}
     <p>
-        This invitation expires in {{ expiry_days }} days{% if expires_at %} ({{ expires_at|date:"Y-m-d H:i T" }}){% endif %}.
+        This invitation expires in {{ expiry_days }} day{{ expiry_days|pluralize }} ({{ expires_at|date:"Y-m-d H:i T" }}).
     </p>
+    {% endif %}
     <p>
         If you were not expecting this invitation, you can safely ignore this email.
     </p>
