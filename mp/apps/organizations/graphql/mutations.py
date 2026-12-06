@@ -91,7 +91,7 @@ def _is_mutation_ratelimited(
     user_rate: str,
     ip_rate: str,
 ) -> bool:
-    """Evaluate and increment both user-scoped and IP-scoped rate limits."""
+    """Evaluate user-scoped rate limit first and IP-scoped limit if not user-limited."""
     if not getattr(settings, "RATELIMIT_ENABLE", True):
         return False
 
