@@ -4,11 +4,17 @@ from typing import TypeVar
 from uuid import UUID
 
 import strawberry
+from django.conf import settings
+from django.http import HttpRequest
+from django_ratelimit import ALL
+from django_ratelimit.core import is_ratelimited
 from strawberry import relay
 
 from mp.apps.organizations.graphql.types import (
     AcceptInvitePayload,
     AcceptOrganizationInviteInput,
+    CancelInviteInput,
+    CancelInvitePayload,
     ConfirmMemberInput,
     ConfirmMemberPayload,
     CreateOrganizationInput,
@@ -18,18 +24,23 @@ from mp.apps.organizations.graphql.types import (
     Organization,
     OrganizationMember,
     OrganizationMutateFailed,
+    ResendInviteInput,
+    ResendInvitePayload,
     RevokeMemberInput,
     RevokeMemberPayload,
 )
 from mp.apps.organizations.services import (
     accept_invite,
+    cancel_invite,
     confirm_member,
     create_organization,
     invite_user,
+    resend_invite,
     revoke_member,
 )
 from mp.core.exceptions import ServiceValidationError
 from mp.core.graphql.permissions import IsAuthenticated
+from mp.core.utils.ip import rl_client_ip, rl_user_or_ip
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +84,44 @@ def _parse_rotated_keys(
     return parsed
 
 
+def _is_mutation_ratelimited(
+    request: HttpRequest,
+    *,
+    group: str,
+    user_rate: str,
+    ip_rate: str,
+) -> bool:
+    """Evaluate user-scoped rate limit first and IP-scoped limit if not user-limited."""
+    if not getattr(settings, "RATELIMIT_ENABLE", True):
+        return False
+
+    user_limited = is_ratelimited(
+        request,
+        group=f"{group}_user",
+        key=rl_user_or_ip,
+        rate=user_rate,
+        method=ALL,
+        increment=True,
+    )
+    if user_limited:
+        return True
+
+    ip_limited = is_ratelimited(
+        request,
+        group=f"{group}_ip",
+        key=rl_client_ip,
+        rate=ip_rate,
+        method=ALL,
+        increment=True,
+    )
+    return bool(ip_limited)
+
+
+def _get_app_origin(request: HttpRequest) -> str | None:
+    """Return the HTTP_ORIGIN header from the GraphQL request if present."""
+    return request.META.get("HTTP_ORIGIN")
+
+
 @strawberry.type
 class OrganizationMutation:
     @strawberry.mutation(permission_classes=[IsAuthenticated])
@@ -104,7 +153,18 @@ class OrganizationMutation:
         info: strawberry.Info,
         input: InviteUserInput,
     ) -> InviteUserPayload:
-        user = info.context.request.user
+        request = info.context.request
+        if _is_mutation_ratelimited(
+            request,
+            group="org_invite",
+            user_rate=settings.ORGANIZATION_INVITE_USER_RATE,
+            ip_rate=settings.ORGANIZATION_INVITE_IP_RATE,
+        ):
+            return OrganizationMutateFailed(
+                message="Too many requests. Please try again later.",
+            )
+
+        user = request.user
         organization_uuid = _parse_global_id(
             input.organization_id,
             "Organization",
@@ -119,6 +179,7 @@ class OrganizationMutation:
                 organization_uuid=organization_uuid,
                 email=input.email,
                 role=input.role.value,
+                app_origin=_get_app_origin(request),
             )
             return OrganizationMember.from_model(member)
         except ServiceValidationError as err:
@@ -136,7 +197,18 @@ class OrganizationMutation:
         info: strawberry.Info,
         input: AcceptOrganizationInviteInput,
     ) -> AcceptInvitePayload:
-        user = info.context.request.user
+        request = info.context.request
+        if _is_mutation_ratelimited(
+            request,
+            group="org_accept_invite",
+            user_rate=settings.ORGANIZATION_ACCEPT_INVITE_USER_RATE,
+            ip_rate=settings.ORGANIZATION_ACCEPT_INVITE_IP_RATE,
+        ):
+            return OrganizationMutateFailed(
+                message="Too many requests. Please try again later.",
+            )
+
+        user = request.user
         try:
             member = accept_invite(
                 user=user,
@@ -150,6 +222,78 @@ class OrganizationMutation:
             logger.exception("Accept invite failed unexpectedly", exc_info=err)
             return OrganizationMutateFailed(
                 message="Something went wrong when accepting an invitation.",
+            )
+
+    @strawberry.mutation(permission_classes=[IsAuthenticated])
+    def resend_invite(
+        self,
+        info: strawberry.Info,
+        input: ResendInviteInput,
+    ) -> ResendInvitePayload:
+        request = info.context.request
+        if _is_mutation_ratelimited(
+            request,
+            group="org_invite",
+            user_rate=settings.ORGANIZATION_INVITE_USER_RATE,
+            ip_rate=settings.ORGANIZATION_INVITE_IP_RATE,
+        ):
+            return OrganizationMutateFailed(
+                message="Too many requests. Please try again later.",
+            )
+
+        user = request.user
+        member_uuid = _parse_global_id(
+            input.member_id,
+            "OrganizationMember",
+            "member",
+        )
+        if isinstance(member_uuid, OrganizationMutateFailed):
+            return member_uuid
+
+        try:
+            member = resend_invite(
+                inviter=user,
+                member_uuid=member_uuid,
+                app_origin=_get_app_origin(request),
+            )
+            return OrganizationMember.from_model(member)
+        except ServiceValidationError as err:
+            logger.warning("Resend invite validation error: %s", err)
+            return OrganizationMutateFailed(message=str(err))
+        except Exception as err:
+            logger.exception("Resend invite failed unexpectedly", exc_info=err)
+            return OrganizationMutateFailed(
+                message="Something went wrong when resending an invitation.",
+            )
+
+    @strawberry.mutation(permission_classes=[IsAuthenticated])
+    def cancel_invite(
+        self,
+        info: strawberry.Info,
+        input: CancelInviteInput,
+    ) -> CancelInvitePayload:
+        user = info.context.request.user
+        member_uuid = _parse_global_id(
+            input.member_id,
+            "OrganizationMember",
+            "member",
+        )
+        if isinstance(member_uuid, OrganizationMutateFailed):
+            return member_uuid
+
+        try:
+            member = cancel_invite(
+                canceler=user,
+                member_uuid=member_uuid,
+            )
+            return OrganizationMember.from_model(member)
+        except ServiceValidationError as err:
+            logger.warning("Cancel invite validation error: %s", err)
+            return OrganizationMutateFailed(message=str(err))
+        except Exception as err:
+            logger.exception("Cancel invite failed unexpectedly", exc_info=err)
+            return OrganizationMutateFailed(
+                message="Something went wrong when canceling an invitation.",
             )
 
     @strawberry.mutation(permission_classes=[IsAuthenticated])

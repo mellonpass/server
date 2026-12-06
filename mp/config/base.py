@@ -262,6 +262,10 @@ CIPHER_DELETE_DAYS_PERIOD = 30
 # ------------------------------------------------------------
 ORGANIZATION_INVITE_EXPIRY_DAYS = 7
 APP_ORIGIN = env("APP_ORIGIN", default="").strip().rstrip("/")
+ORGANIZATION_INVITE_USER_RATE = "10/m"
+ORGANIZATION_INVITE_IP_RATE = "20/m"
+ORGANIZATION_ACCEPT_INVITE_USER_RATE = "10/m"
+ORGANIZATION_ACCEPT_INVITE_IP_RATE = "10/m"
 
 # FERNET
 # ------------------------------------------------------------

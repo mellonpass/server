@@ -35,7 +35,7 @@ from mp.apps.authx.services import (
 from mp.apps.authx.tasks import send_account_verification_link_task
 from mp.cloudflare import validate_turnstile
 from mp.core.exceptions import InvalidCredentialsError, ServiceValidationError
-from mp.core.utils.ip import rl_client_ip
+from mp.core.utils.ip import rl_client_ip, rl_user_or_ip
 from mp.crypto import verify_jwt
 
 logger = logging.getLogger(__name__)
@@ -47,13 +47,6 @@ def rl_email(group, request: HttpRequest):  # noqa: ARG001, ANN001
     serializer = AuthenticationSerializer()
     auth_data = serializer.load(json.loads(request.body))
     return auth_data["email"]
-
-
-def rl_user_or_ip(group: object, request: HttpRequest) -> str:
-    """Return a ratelimit key scoped to the authenticated user or client IP."""
-    if request.user.is_authenticated:
-        return str(request.user.pk)
-    return rl_client_ip(group, request) or "unknown"
 
 
 def _turnstile_view_validation(action: str, token: str | None) -> JsonResponse | None:
