@@ -17,6 +17,7 @@ from mp.apps.organizations.models import (
     OrganizationMemberRole,
     OrganizationMemberStatus,
 )
+from mp.apps.organizations.tasks import send_organization_invite_email_task
 from mp.core.exceptions import ServiceValidationError
 
 MAX_ORGANIZATION_NAME_LENGTH = 150
@@ -101,6 +102,8 @@ def invite_user(
     organization_uuid: UUID,
     email: str,
     role: str = OrganizationMemberRole.MEMBER,
+    *,
+    app_origin: str | None = None,
 ) -> OrganizationMember:
     """Invite a user by email to join an organization.
 
@@ -185,16 +188,22 @@ def invite_user(
         existing_member.invite_token = invite_token
         existing_member.invite_expires_at = invite_expires_at
         existing_member.save()
-        return existing_member
+        member = existing_member
+    else:
+        member = OrganizationMember.objects.create(
+            organization=organization,
+            email=cleaned_email,
+            role=role,
+            status=OrganizationMemberStatus.INVITED,
+            invite_token=invite_token,
+            invite_expires_at=invite_expires_at,
+        )
 
-    return OrganizationMember.objects.create(
-        organization=organization,
-        email=cleaned_email,
-        role=role,
-        status=OrganizationMemberStatus.INVITED,
-        invite_token=invite_token,
-        invite_expires_at=invite_expires_at,
+    send_organization_invite_email_task(
+        member_uuid=str(member.uuid),
+        app_origin=app_origin,
     )
+    return member
 
 
 @transaction.atomic
@@ -292,8 +301,10 @@ def _lock_invited_member_for_admin(
 def resend_invite(
     inviter: User,
     member_uuid: UUID,
+    *,
+    app_origin: str | None = None,
 ) -> OrganizationMember:
-    """Rotate the invitation token and extend expiration for a pending invite."""
+    """Rotate the invitation token, extend expiration, and re-dispatch invite email."""
     member = _lock_invited_member_for_admin(
         inviter,
         member_uuid,
@@ -306,6 +317,10 @@ def resend_invite(
     member.invite_expires_at = _get_invite_expiry()
     member.save()
 
+    send_organization_invite_email_task(
+        member_uuid=str(member.uuid),
+        app_origin=app_origin,
+    )
     return member
 
 

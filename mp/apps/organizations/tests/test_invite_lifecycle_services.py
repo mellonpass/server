@@ -25,7 +25,10 @@ from mp.core.exceptions import ServiceValidationError
 pytestmark = pytest.mark.django_db
 
 
-def test_invite_user_sets_expiry_and_is_non_enumerating():
+def test_invite_user_sets_expiry_dispatches_task_and_is_non_enumerating(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
     owner = UserFactory()
     existing_user = UserFactory(email="existing-target@example.com")
     org = OrganizationFactory()
@@ -41,12 +44,14 @@ def test_invite_user_sets_expiry_and_is_non_enumerating():
         organization_uuid=org.uuid,
         email=existing_user.email,
         role=OrganizationMemberRole.MEMBER,
+        app_origin="https://app.example.com",
     )
     unregistered_member = invite_user(
         inviter=owner,
         organization_uuid=org.uuid,
         email="nonexistent-target@example.com",
         role=OrganizationMemberRole.MEMBER,
+        app_origin="https://app.example.com",
     )
     after = timezone.now()
 
@@ -61,8 +66,21 @@ def test_invite_user_sets_expiry_and_is_non_enumerating():
             <= after + timedelta(days=7)
         )
 
+    assert mock_task.call_count == 2
+    mock_task.assert_any_call(
+        member_uuid=str(existing_member.uuid),
+        app_origin="https://app.example.com",
+    )
+    mock_task.assert_any_call(
+        member_uuid=str(unregistered_member.uuid),
+        app_origin="https://app.example.com",
+    )
 
-def test_invite_user_reissues_expired_invitation():
+
+def test_invite_user_reissues_expired_invitation(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
     owner = UserFactory()
     org = OrganizationFactory()
     OrganizationMemberFactory.create_confirmed(
@@ -91,6 +109,10 @@ def test_invite_user_reissues_expired_invitation():
     assert reinvited.invite_token != "old-expired-token"
     assert reinvited.invite_expires_at is not None
     assert reinvited.invite_expires_at > timezone.now()
+    mock_task.assert_called_once_with(
+        member_uuid=str(reinvited.uuid),
+        app_origin=None,
+    )
 
 
 def test_invite_user_admin_cannot_overwrite_expired_owner_invite():
@@ -206,7 +228,10 @@ def test_accept_invite_rejects_expired_token_and_clears_expiry_on_success():
     assert accepted.invite_expires_at is None
 
 
-def test_resend_invite_success_and_boundaries():
+def test_resend_invite_success_and_boundaries(mocker):
+    mock_task = mocker.patch(
+        "mp.apps.organizations.services.send_organization_invite_email_task",
+    )
     owner = UserFactory()
     admin = UserFactory()
     regular = UserFactory()
@@ -264,9 +289,12 @@ def test_resend_invite_success_and_boundaries():
     ):
         resend_invite(inviter=owner, member_uuid=accepted_member.uuid)
 
+    mock_task.assert_not_called()
+
     resent = resend_invite(
         inviter=admin,
         member_uuid=invited_member.uuid,
+        app_origin="https://app.example.com",
     )
     assert resent.invite_token is not None
     assert resent.invite_token != "initial-token"
@@ -283,6 +311,16 @@ def test_resend_invite_success_and_boundaries():
     assert resent_owner.invite_token != "owner-token"
     assert resent_owner.invite_expires_at is not None
     assert resent_owner.invite_expires_at > timezone.now()
+
+    assert mock_task.call_count == 2
+    mock_task.assert_any_call(
+        member_uuid=str(invited_member.uuid),
+        app_origin="https://app.example.com",
+    )
+    mock_task.assert_any_call(
+        member_uuid=str(invited_owner.uuid),
+        app_origin=None,
+    )
 
 
 def test_cancel_invite_success_and_boundaries():
