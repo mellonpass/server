@@ -63,7 +63,10 @@ def test_resolve_app_origin_uses_configured_app_origin_fallback_in_prod():
     CSRF_TRUSTED_ORIGINS=["https://*.mellonpass.com"],
 )
 def test_resolve_app_origin_rejects_untrusted_malformed_and_http_origins():
-    assert resolve_app_origin("https://evil.com") == "https://mellonpass.com"
+    assert (
+        resolve_app_origin("https://untrusted.example.com")
+        == "https://mellonpass.com"
+    )
     assert (
         resolve_app_origin("https://vault.mellonpass.com/phish?x=1")
         == "https://mellonpass.com"
